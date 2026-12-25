@@ -1630,6 +1630,43 @@ function onInstrumentChange() {
 }
 
 // FIX #4: Lock fetchMarketData to prevent races with analysis
+// ── NQ vía Alertsify (servidor propio) ──
+const AURUM_SERVER = 'https://aurum-nq-server.onrender.com';
+let nqActive = false;
+
+async function fetchFromNQServer() {
+  nqActive = false;
+  try {
+    const tf = document.getElementById('tfSelect')?.value || '15min';
+    const data = await (await fetch(`${AURUM_SERVER}/candles?tf=${tf}`)).json();
+    const candles = data.candles || [];
+    // mínimo de velas para EMA50, y que no estén viejas
+    if(candles.length < 60 || Date.now() - data.lastBar > 15*60*1000) return false;
+    const closes = candles.map(c => c.c);
+    const last = candles[candles.length-1], prev = candles[candles.length-2];
+    const rsi = calcRSI(closes), atr = calcATR(candles);
+    const ema9 = calcEMA(closes, 9), ema21 = calcEMA(closes, 21), ema50 = calcEMA(closes, 50);
+    technicalData = {
+      rsi: rsi ? rsi.toFixed(1) : '—', atr: atr ? atr.toFixed(2) : '—',
+      ema9: ema9 ? ema9.toFixed(2) : '—', ema21: ema21 ? ema21.toFixed(2) : '—',
+      ema50: ema50 ? ema50.toFixed(2) : '—',
+      trend: ema9 && ema21 ? (ema9 > ema21 ? 'ALCISTA' : 'BAJISTA') : '—',
+      candles: candles.slice(-10), lastCandle: last, totalCandles: candles.length, instrument: 'NDX'
+    };
+    const ch = last.c - prev.c;
+    marketData = { price: last.c, ch, chp: ch/prev.c*100, isFallback: false };
+    nqActive = true;
+    // los niveles del índice NDX no cuadran con precios del futuro NQ
+    keyLevels = null;
+    const kl = document.getElementById('keyLevelsBlock');
+    if(kl) kl.style.display = 'none';
+    const st = document.getElementById('polygonStatus');
+    if(st) { st.style.display = 'block'; st.style.color = 'var(--green)'; st.textContent = `◆ NQ ALERTSIFY · ${candles.length} velas`; }
+    updateMarketUI();
+    return true;
+  } catch(e) { console.warn('NQ server:', e); return false; }
+}
+
 async function fetchMarketData(force=false) {
   // Don't fetch if an analysis is in progress unless forced
   if(isFetching) return;
@@ -1638,6 +1675,8 @@ async function fetchMarketData(force=false) {
   try {
     const polygonKey = document.getElementById('polygonKey')?.value.trim();
     const instrument = document.getElementById('instrumentSelect')?.value || 'XAUUSD';
+    if(instrument !== 'NDX') nqActive = false;
+    if(instrument === 'NDX' && await fetchFromNQServer()) return;
     if(polygonKey) {
       await fetchFromPolygon(polygonKey, instrument);
     } else {
@@ -1730,7 +1769,7 @@ async function fetchFromFallback(instrument) {
   if(instrument === 'NDX') {
     // Try Twelve Data direct NDX first
     try {
-      const r = await fetch('https://api.twelvedata.com/price?symbol=NDX/USD&apikey=dd53883de1a84cccaf65bf7f4e7a4756');
+      const r = await fetch(`${AURUM_SERVER}/td/price?symbol=NDX/USD`);
       const d = await r.json();
       if(d.price) {
         marketData = { price: parseFloat(d.price), ch:0, chp:0 };
@@ -1765,7 +1804,7 @@ async function fetchFromFallback(instrument) {
     }
   } catch(e) {}
   try {
-    const r2 = await fetch('https://api.twelvedata.com/price?symbol=XAU/USD&apikey=dd53883de1a84cccaf65bf7f4e7a4756');
+    const r2 = await fetch(`${AURUM_SERVER}/td/price?symbol=XAU/USD`);
     const d2 = await r2.json();
     if(d2.price) { marketData = { price: parseFloat(d2.price), ch:0, chp:0, isFallback: true }; updateMarketUI(); return; }
   } catch(e2) {}
@@ -1800,7 +1839,7 @@ async function fetchDXYData() {
 
   // Twelve Data — cambio diario correcto (DXY no es un par forex de Polygon)
   try {
-    const res  = await fetch('https://api.twelvedata.com/quote?symbol=DXY&apikey=dd53883de1a84cccaf65bf7f4e7a4756');
+    const res  = await fetch(`${AURUM_SERVER}/td/quote?symbol=DXY`);
     const data = await res.json();
     if(data.close && !data.code) {
       const price = parseFloat(data.close);
@@ -1835,7 +1874,7 @@ async function fetchDXYData() {
 
   // Último fallback: solo precio, sin cambio diario
   try {
-    const res  = await fetch('https://api.twelvedata.com/price?symbol=DXY&apikey=dd53883de1a84cccaf65bf7f4e7a4756');
+    const res  = await fetch(`${AURUM_SERVER}/td/price?symbol=DXY`);
     const data = await res.json();
     if(data.price && !data.code) {
       dxyData = { price: parseFloat(data.price), ch: 0, chp: 0, timestamp: Date.now() };
@@ -1917,6 +1956,7 @@ function updateDXYUI() {
 async function fetchKeyLevels() {
   const instrument = document.getElementById('instrumentSelect')?.value || 'XAUUSD';
   const block = document.getElementById('keyLevelsBlock');
+  if(instrument === 'NDX' && nqActive) { keyLevels = null; if(block) block.style.display = 'none'; return; }
   if(block) block.style.display = 'block';
 
   const polygonKey = document.getElementById('polygonKey')?.value.trim();
@@ -1938,7 +1978,7 @@ async function fetchKeyLevels() {
     // Fallback Twelve Data
     if(!daily) {
       const sym = instrument === 'XAUUSD' ? 'XAU/USD' : 'NDX';
-      const res = await fetch(`https://api.twelvedata.com/time_series?symbol=${sym}&interval=1day&outputsize=30&apikey=dd53883de1a84cccaf65bf7f4e7a4756`);
+      const res = await fetch(`${AURUM_SERVER}/td/time_series?symbol=${sym}&interval=1day&outputsize=30`);
       const d   = await res.json();
       if(d.values && d.values.length >= 5) {
         daily = d.values.reverse().map(v => ({ h: parseFloat(v.high), l: parseFloat(v.low), o: parseFloat(v.open), c: parseFloat(v.close), t: new Date(v.datetime).getTime()/1000 }));
@@ -1968,6 +2008,7 @@ async function fetchKeyLevels() {
     const monthCandles = daily.filter(c => (c.t || c.timestamp) >= month1);
     const monthlyOpen = monthCandles.length ? (monthCandles[0].o || monthCandles[0].open) : null;
 
+    if(instrument === 'NDX' && nqActive) return;
     keyLevels = { pdh, pdl, pwh, pwl, monthlyOpen, timestamp: Date.now() };
     updateKeyLevelsUI();
   } catch(e) { console.error('Key levels fetch error:', e); }
